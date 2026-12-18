@@ -49,7 +49,60 @@ if st.button("Sair"):
 if not st.checkbox("Confirmo que os exames são sintéticos ou anonimizados, inclusive nos pixels, e autorizados para pesquisa"):
     st.stop()
 
-source = st.radio("Origem", ["Importação manual", "Recepção DICOM local"])
+if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria óssea (DXA)']) == 'Densitometria óssea (DXA)':
+    from PIL import ImageOps
+    import json
+    st.subheader('Densitometria óssea — transcrição experimental')
+    st.info('Use fotos anonimizadas da folha de resultados. A foto não permite medir densidade óssea nem validar a aquisição.')
+    photos = st.file_uploader('Fotos dos resultados', type=['jpg','jpeg','png'], accept_multiple_files=True, key='dxa_photos')
+    fp = hashlib.sha256(b''.join(hashlib.sha256(f.getvalue()).digest() for f in photos)).hexdigest()
+    if st.session_state.get('dxa_fp') != fp:
+        st.session_state['dxa_fp'] = fp
+        for k in ['dxa_rows','dxa_text','dxa_confirm']:
+            st.session_state.pop(k, None)
+    content = [{'type':'input_text','text':'Transcreva exclusivamente valores impressos legíveis de DXA. Não diagnostique, não estime valores. Retorne apenas JSON array de objetos com chaves local, dmo, t_score, z_score (strings; vazio se ilegível). Preserve sinais negativos, unidades, lateralidade e níveis vertebrais. Não transcreva identificadores.'}]
+    valid = bool(photos) and len(photos)<=6 and sum(f.size for f in photos)<=30_000_000
+    if valid:
+        try:
+            for f in photos:
+                im = Image.open(io.BytesIO(f.getvalue()))
+                if im.width*im.height > 24_000_000: raise ValueError('Imagem grande')
+                im = ImageOps.exif_transpose(im).convert('RGB')
+                st.image(im, caption='Confira legibilidade e ausência de identificação', width=350)
+                buf=io.BytesIO(); im.save(buf, format='PNG')
+                content.append({'type':'input_image','image_url':'data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode('ascii'),'detail':'high'})
+        except Exception:
+            valid=False; st.error('Foto inválida ou muito grande.')
+    elif photos:
+        st.error('Limite: 6 fotos e 30 MB.')
+    consent=st.checkbox('Fotos sem identificação, autorizadas para envio externo exclusivamente para pesquisa', key='dxa_consent')
+    if st.button('Extrair valores impressos', disabled=not(valid and consent)):
+        try:
+            key=os.environ.get('OPENAI_API_KEY') or st.secrets.get('OPENAI_API_KEY','')
+            result=OpenAI(api_key=key,timeout=90,max_retries=1).responses.create(model=os.environ.get('OPENAI_MODEL','gpt-4.1'),input=[{'role':'user','content':content}],max_output_tokens=1500,store=False)
+            raw=result.output_text.strip()
+            if raw.startswith('```'): raw=raw.split('\n',1)[1].rsplit('```',1)[0]
+            rows=json.loads(raw)
+            if not isinstance(rows,list) or len(rows)>30: raise ValueError('Formato')
+            st.session_state['dxa_rows']=[{k:str(r.get(k,'') or '')[:120] for k in ['local','dmo','t_score','z_score']} for r in rows if isinstance(r,dict)]
+            st.session_state.pop('dxa_confirm',None)
+        except Exception:
+            st.error('Não foi possível extrair os valores. Confira a API ou digite manualmente.')
+    rows=st.data_editor(st.session_state.get('dxa_rows',[{'local':'','dmo':'','t_score':'','z_score':''}]),num_rows='dynamic',key='dxa_editor_'+fp, use_container_width=True)
+    group=st.selectbox('Grupo clínico confirmado pelo revisor',['Não informado','Mulher pós-menopausa','Homem com 50 anos ou mais','Mulher pré-menopausa adulta','Homem adulto abaixo de 50 anos','Outro / pediátrico'])
+    quality=st.text_area('Qualidade técnica e artefatos (avaliação médica; não inferir da foto)')
+    confirmed=st.checkbox('Conferi todos os valores, sinais, unidades e regiões com o resultado original',key='dxa_confirm')
+    if st.button('Montar rascunho de transcrição',disabled=not confirmed):
+        lines=['DENSITOMETRIA ÓSSEA — RASCUNHO EXPERIMENTAL','Técnica: DXA (confirmar equipamento e aquisição).','Grupo informado: '+group,'Qualidade técnica: '+(quality or 'Pendente de avaliação médica.'),'Resultados transcritos (DMO em g/cm², confirmar unidade):']
+        for r in rows:
+            if r.get('local'): lines.append(f"{r['local']}: DMO {r.get('dmo') or 'não informado'}; T-score {r.get('t_score') or 'não informado'}; Z-score {r.get('z_score') or 'não informado'}.")
+        lines+=['Conclusão: classificação densitométrica pendente de avaliação médica.','Comparação: não avaliada.']
+        st.session_state['dxa_text']='\n'.join(lines)
+    st.text_area('Rascunho editável — não validado',key='dxa_text',height=300)
+    st.caption('Referência: ISCD Official Adult Positions. Não utilizar para assistência clínica.')
+    st.stop()
+
+source = st.radio("Origem", ["Importação manual", "Recepção DICOM local", "Exames recebidos"])
 if source == "Recepção DICOM local":
     st.info("Envie exames de teste anonimizados ao Orthanc pelo Weasis. O receptor deve estar no mesmo computador que executa esta versão local.")
     st.code("AE Title: ORTHANC | Porta: 4242 | IP: 127.0.0.1 (mesmo PC)")
@@ -79,6 +132,37 @@ if source == "Recepção DICOM local":
             st.warning("Receptor local indisponível ou estudo excede o limite.")
     else:
         st.info("Recepção local desativada neste servidor. Use a instalação local; não exponha o Orthanc à internet.")
+elif source == "Exames recebidos":
+    import urllib.request
+    import json
+    import re
+    from urllib.parse import quote
+    files = []
+    class ReceivedFile(io.BytesIO):
+        @property
+        def size(self): return len(self.getbuffer())
+    endpoint = os.environ.get("DICOM_STORAGE_URL", "").rstrip("/")
+    token = os.environ.get("DICOM_STORAGE_TOKEN", "")
+    api_key = os.environ.get("DICOM_STORAGE_API_KEY", "")
+    def storage_request(path, payload=None):
+        if not endpoint.startswith("https://") or not token or not api_key:
+            raise ValueError("Configuração ausente")
+        req = urllib.request.Request(endpoint + path, data=payload, headers={
+            "Authorization": "Bearer " + token, "apikey": api_key,
+            "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as res:
+            data = res.read(200_000_001)
+            if len(data) > 200_000_000: raise ValueError("Limite de tamanho")
+            return data
+    st.button("Atualizar lista de exames")
+    try:
+        entries = json.loads(storage_request("/storage/v1/object/list/dicom-testes", json.dumps({"prefix":"", "limit":100,"offset":0,"sortBy":{"column":"created_at","order":"desc"}}).encode()))
+        names = [e["name"] for e in entries if re.fullmatch(r"[a-f0-9]{32}\.zip", e.get("name", ""))]
+        chosen = st.selectbox("Exame recebido (código de teste)", names, index=None)
+        if chosen and st.checkbox("Confirmo que este estudo foi revisado e anonimizado"):
+            files = [ReceivedFile(storage_request("/storage/v1/object/authenticated/dicom-testes/" + quote(chosen, safe="")))]
+    except Exception:
+        st.info("Caixa de entrada indisponível. Configure o armazenamento privado e as credenciais no servidor.")
 else:
     files = st.file_uploader(
     "Importar imagens DICOM ou ZIP",
@@ -192,8 +276,8 @@ with left:
         st.caption(f"Resolução original: {images[idx].shape[1]} × {images[idx].shape[0]} pixels")
         base = images[idx]
         if ct_data[idx] is not None:
-            window = st.selectbox("Janela TC", ["Cérebro", "Pulmão", "Osso", "Partes moles"])
-            center, width = {"Cérebro": (40,80), "Pulmão": (-600,1500), "Osso": (400,1800), "Partes moles": (40,400)}[window]
+            window = st.selectbox("Janela TC", ["Cérebro", "Subdural", "Pulmão", "Osso", "Partes moles"])
+            center, width = {"Cérebro": (40,80), "Subdural": (75,200), "Pulmão": (-600,1500), "Osso": (400,1800), "Partes moles": (40,400)}[window]
             base = np.clip((ct_data[idx] - (center-width/2))/width, 0, 1)
         a = np.clip(
             (base-0.5)*contrast+0.5+brightness,
@@ -221,7 +305,27 @@ with right:
     if not key:
         st.warning("OPENAI_API_KEY não configurada no servidor.")
     if any(x is not None for x in ct_data):
-        st.warning("TC: visualização experimental. Avaliação automática desativada até validação de séries completas; cortes isolados não excluem alterações.")
+        st.warning("TC: revisão manual experimental; análise automática não validada e desativada.")
+        region = st.selectbox("Região da TC", ["Crânio", "Tórax", "Abdome total e pelve"])
+        phase = st.selectbox("Contraste / fase (confirmação manual)", ["Não informado", "Sem contraste", "Arterial", "Venosa / portal", "Tardia", "Multifásico"])
+        anatomy = {
+            "Crânio": ["Parênquima cerebral", "Ventrículos e cisternas", "Linha média", "Espaços extra-axiais", "Calota e base craniana"],
+            "Tórax": ["Pulmões e vias aéreas", "Pleuras", "Mediastino e hilos", "Coração e grandes vasos", "Parede torácica e ossos"],
+            "Abdome total e pelve": ["Fígado e vias biliares", "Baço e pâncreas", "Adrenais, rins e vias urinárias", "Alças intestinais e apêndice", "Vasos e linfonodos", "Peritônio e retroperitônio", "Órgãos pélvicos e ossos"]
+        }[region]
+        ct_indices = [i for i, a in enumerate(ct_data) if a is not None]
+        groups = {}
+        for i in ct_indices:
+            groups.setdefault((studies[i], series_ids[i]), []).append(i)
+        st.write("Séries recebidas (não comprova cobertura completa):")
+        for n, indices in enumerate(groups.values(), 1):
+            gaps = np.abs(np.diff([positions[i] for i in indices]))
+            positive = gaps[gaps > 0.001]
+            irregular = bool(len(positive) and np.any(positive > 1.5*np.median(positive)))
+            st.caption(f"Série {n}: {len(indices)} cortes; " + ("espaçamento irregular — conferir" if irregular else "conferir cobertura e geometria no original"))
+        if st.button("Preparar roteiro de revisão TC"):
+            st.session_state["draft"] = f"TC DE {region.upper()} — ROTEIRO EXPERIMENTAL\nTÉCNICA: contraste/fase informada: {phase}. Confirmar séries e cobertura.\n\nACHADOS (preencher após revisão médica):\n" + "\n".join(f"{a}: não avaliado." for a in anatomy) + "\n\nCONCLUSÃO: pendente de avaliação médica."
+
     selected = st.multiselect("Incidências para análise", list(range(len(images))), default=list(range(len(images))) if len(images) <= 2 else [], format_func=lambda i: f"Imagem {i+1} — {views[i]}")
     same_study = bool(selected) and bool(studies[selected[0]]) and len({studies[i] for i in selected}) == 1
     if selected and not same_study:
