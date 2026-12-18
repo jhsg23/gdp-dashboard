@@ -77,9 +77,9 @@ if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria ós
     fp = hashlib.sha256(b''.join(hashlib.sha256(f.getvalue()).digest() for f in photos)).hexdigest()
     if st.session_state.get('dxa_fp') != fp:
         st.session_state['dxa_fp'] = fp
-        for k in ['dxa_rows','dxa_text','dxa_confirm']:
+        for k in ['dxa_rows','dxa_text','dxa_confirm','dxa_second']:
             st.session_state.pop(k, None)
-    content = [{'type':'input_text','text':'Transcreva exclusivamente valores impressos legíveis de DXA. Não diagnostique, não estime valores. Retorne apenas JSON array de objetos com chaves local, dmo, t_score, z_score (strings; vazio se ilegível). Preserve sinais negativos, unidades, lateralidade e níveis vertebrais. Não transcreva identificadores.'}]
+    content = [{'type':'input_text','text':'Leia somente as tabelas impressas de DXA. Extraia apenas coluna lombar combinada L1-L4 (ou combinação explicitamente selecionada), colo femoral e fêmur total, com lateralidade explícita. Ignore Ward, trocanter, diáfise e vértebras isoladas. Não invente nem calcule valores. Retorne JSON array com local, dmo, t_score, z_score, todos strings; vazio se ilegível. Confira cada coluna e sinal. Não transcreva identificadores.'}]
     valid = bool(photos) and len(photos)<=6 and sum(f.size for f in photos)<=30_000_000
     if valid:
         try:
@@ -88,8 +88,8 @@ if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria ós
                 if im.width*im.height > 24_000_000: raise ValueError('Imagem grande')
                 im = ImageOps.exif_transpose(im).convert('RGB')
                 st.image(im, caption='Confira legibilidade e ausência de identificação', width=350)
-                im.thumbnail((2400,2400))
-                buf=io.BytesIO(); im.save(buf, format='JPEG', quality=92)
+                im.thumbnail((3200,3200))
+                buf=io.BytesIO(); im.save(buf, format='JPEG', quality=97)
                 content.append({'type':'input_image','image_url':'data:image/jpeg;base64,'+base64.b64encode(buf.getvalue()).decode('ascii'),'detail':'high'})
         except Exception:
             valid=False; st.error('Foto inválida ou muito grande.')
@@ -109,6 +109,11 @@ if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria ós
                 if not isinstance(rows,list) or not rows or len(rows)>30: raise ValueError('Formato')
                 clean=[{k:str(r.get(k) if r.get(k) is not None else '')[:120] for k in ['local','dmo','t_score','z_score']} for r in rows if isinstance(r,dict) and r.get('local')]
                 if not clean: raise ValueError('Sem resultados')
+                second=OpenAI(api_key=key,timeout=90,max_retries=1).responses.create(model=os.environ.get('OPENAI_MODEL','gpt-4.1'),input=[{'role':'user','content':content}],max_output_tokens=3500,store=False)
+                raw2=second.output_text.strip()
+                if raw2.startswith('```'): raw2=raw2.split('\n',1)[1].rsplit('```',1)[0]
+                rows2=json.loads(raw2)
+                st.session_state['dxa_second']=rows2
                 st.session_state['dxa_rows']=clean
                 st.session_state.pop('dxa_confirm',None)
                 st.session_state.pop('dxa_text',None)
@@ -125,22 +130,53 @@ if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria ós
         else:
             st.info('Carregue as fotos, marque a autorização e clique em Analisar densitometria. Os valores aparecerão aqui.')
             st.stop()
-    st.info('Confira ou preencha os valores com o exame original antes de gerar o pré-laudo.')
-    rows=st.data_editor(st.session_state['dxa_rows'],num_rows='dynamic',key='dxa_editor_'+fp, use_container_width=True)
-    group=st.selectbox('Grupo clínico confirmado pelo revisor',['Não informado','Mulher pós-menopausa','Homem com 50 anos ou mais','Mulher pré-menopausa adulta','Homem adulto abaixo de 50 anos','Outro / pediátrico'])
-    quality=st.text_area('Qualidade técnica e artefatos (opcional; avaliação médica)')
-    conclusion=st.text_area('Conclusão informada pelo médico (opcional)')
-    confirmed=st.checkbox('Conferi os valores, sinais, unidades e regiões com o resultado original',key='dxa_confirm')
-    if st.button('Gerar pré-laudo',disabled=not confirmed):
-        lines=['DENSITOMETRIA ÓSSEA — PRÉ-LAUDO EXPERIMENTAL','', 'TÉCNICA','Absorciometria por dupla energia de raios X (DXA), conforme resultado apresentado.','Grupo clínico: '+group,'Qualidade técnica: '+(quality or 'Pendente de avaliação médica.'),'','RESULTADOS']
-        for r in rows:
-            if r.get('local'): lines.append(f"{r['local']}: DMO {r.get('dmo') or 'não informado'}; T-score {r.get('t_score') or 'não informado'}; Z-score {r.get('z_score') or 'não informado'}.")
-        lines+=['','CONCLUSÃO',conclusion.strip() or 'Classificação densitométrica pendente de avaliação médica.','Comparação com exames anteriores: não avaliada.']
-        st.session_state['dxa_text']='\n'.join(lines)
-    if st.session_state.get('dxa_text'):
-        draft=st.text_area('Pré-laudo editável — não validado',key='dxa_text',height=320)
+    st.info('Confira todos os valores com o exame original. As duas leituras podem errar, mesmo quando concordam.')
+    if 'dxa_second' in st.session_state:
+        with st.expander('Segunda leitura independente — compare os valores', expanded=True):
+            st.write(st.session_state['dxa_second'])
+    rows=st.data_editor(st.session_state['dxa_rows'],num_rows='dynamic',key='dxa_editor_'+fp,use_container_width=True)
+    group=st.selectbox('Grupo clínico confirmado pelo médico',['Não informado','Mulher pós-menopausa','Homem com 50 anos ou mais','Mulher pré-menopausa adulta','Homem adulto abaixo de 50 anos','Outro / pediátrico'])
+    equipment=st.text_input('Fabricante, modelo e versão do software (se conhecidos)')
+    indication=st.text_input('Indicação clínica')
+    quality=st.text_area('Qualidade técnica e artefatos — avaliação médica')
+    comparison=st.text_area('Comparação com exames anteriores (se válida)')
+    st.caption('Selecione somente regiões tecnicamente válidas, com lateralidade e níveis confirmados. Não selecione Ward, trocanter ou vértebras isoladas.')
+    selected=[]
+    for i,r in enumerate(rows):
+        if r.get('local') and st.checkbox('Região válida: '+str(r['local']),key=f'dxa_valid_{fp}_{i}'):
+            selected.append(r)
+    import re
+    def number(v):
+        v=str(v).strip().replace('−','-').replace(',','.')
+        if not re.fullmatch(r'[+-]?\d+(?:\.\d+)?',v): raise ValueError('Score inválido')
+        return float(v)
+    def eligible(r):
+        name=str(r['local']).lower().replace('–','-')
+        return bool(re.search(r'l[1-4]\s*-\s*l[1-4]',name) or ('colo' in name and ('direit' in name or 'esquerd' in name)) or ('total' in name and ('fêmur' in name or 'femur' in name or 'quadril' in name) and ('direit' in name or 'esquerd' in name))) and not any(x in name for x in ['ward','trocanter','diáfise'])
+    classification='Classificação pendente de avaliação médica.'
+    try:
+        if not selected or not all(eligible(r) for r in selected): raise ValueError('Regiões inválidas')
+        if group in ['Mulher pós-menopausa','Homem com 50 anos ou mais']:
+            score=min(number(r['t_score']) for r in selected)
+            classification=('Osteoporose densitométrica.' if score<=-2.5 else 'Baixa massa óssea (osteopenia).' if score<-1 else 'Densidade mineral óssea dentro dos limites da normalidade.')
+            classification+=f' Menor T-score válido: {score:+.1f}.'
+        elif group in ['Mulher pré-menopausa adulta','Homem adulto abaixo de 50 anos']:
+            score=min(number(r['z_score']) for r in selected)
+            classification=('DMO abaixo do esperado para a idade.' if score<=-2 else 'DMO dentro do esperado para a idade.')
+    except (ValueError,TypeError,KeyError):
+        pass
+    signature=hashlib.sha256(json.dumps([rows,selected,group,quality,equipment,indication,comparison],ensure_ascii=False,default=str).encode()).hexdigest()
+    confirmed=st.checkbox('Conferi os valores e a validade técnica das regiões com o exame original',key='dxa_confirm_'+signature)
+    if st.button('Gerar pré-laudo',disabled=not(confirmed and quality.strip() and selected and group!='Não informado')):
+        lines=['DENSITOMETRIA ÓSSEA — PRÉ-LAUDO EXPERIMENTAL','','TÉCNICA','Absorciometria por dupla energia de raios X (DXA). Equipamento: '+(equipment or 'não informado')+'.','Indicação: '+(indication or 'não informada')+'.','Qualidade técnica: '+quality,'','RESULTADOS']
+        for r in selected:
+            lines.append(f"{r['local']}: DMO {r.get('dmo') or 'não informado'}; T-score {r.get('t_score') or 'não informado'}; Z-score {r.get('z_score') or 'não informado'}.")
+        lines+=['','CONCLUSÃO',classification,'Comparação: '+(comparison or 'não avaliada')+'.','','Rascunho experimental sujeito à revisão médica; não é laudo assinado.']
+        st.session_state['dxa_text_'+signature]='\n'.join(lines)
+    if st.session_state.get('dxa_text_'+signature):
+        draft=st.text_area('Pré-laudo editável — não validado',key='dxa_text_'+signature,height=350)
         st.code(draft,language=None)
-    st.caption('Referência: ISCD Official Adult Positions. Não utilizar para assistência clínica.')
+    st.caption('Referências: CBR/PADI e ISCD Official Adult Positions. Uso experimental; não utilizar para assistência clínica.')
     st.stop()
 
 source = st.radio("Origem", ["Importação manual", "Recepção DICOM local", "Exames recebidos"])
