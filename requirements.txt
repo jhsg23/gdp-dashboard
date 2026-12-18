@@ -1,2 +1,8 @@
-streamlit
-pandas
+streamlit>=1.40,<2
+pydicom>=3.0,<4
+numpy
+Pillow
+pylibjpeg
+pylibjpeg-libjpeg
+pylibjpeg-openjpeg
+openai
