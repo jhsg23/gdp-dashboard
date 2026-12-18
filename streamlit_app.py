@@ -132,19 +132,17 @@ if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria ós
             st.stop()
     st.info('Confira todos os valores com o exame original. As duas leituras podem errar, mesmo quando concordam.')
     if 'dxa_second' in st.session_state:
-        with st.expander('Segunda leitura independente — compare os valores', expanded=True):
+        with st.expander('Segunda leitura independente — compare os valores', expanded=False):
             st.write(st.session_state['dxa_second'])
-    rows=st.data_editor(st.session_state['dxa_rows'],num_rows='dynamic',key='dxa_editor_'+fp,use_container_width=True)
     group=st.selectbox('Grupo clínico confirmado pelo médico',['Não informado','Mulher pós-menopausa','Homem com 50 anos ou mais','Mulher pré-menopausa adulta','Homem adulto abaixo de 50 anos','Outro / pediátrico'])
-    equipment=st.text_input('Fabricante, modelo e versão do software (se conhecidos)')
-    indication=st.text_input('Indicação clínica')
-    quality=st.text_area('Qualidade técnica e artefatos — avaliação médica')
-    comparison=st.text_area('Comparação com exames anteriores (se válida)')
-    st.caption('Selecione somente regiões tecnicamente válidas, com lateralidade e níveis confirmados. Não selecione Ward, trocanter ou vértebras isoladas.')
-    selected=[]
-    for i,r in enumerate(rows):
-        if r.get('local') and st.checkbox('Região válida: '+str(r['local']),key=f'dxa_valid_{fp}_{i}'):
-            selected.append(r)
+    st.caption('Confira os números e marque Válida apenas nas regiões tecnicamente adequadas. Não marque Ward, trocanter ou vértebras isoladas.')
+    rows=st.data_editor([dict(r, valida=False) for r in st.session_state['dxa_rows']],num_rows='dynamic',key='dxa_review_'+fp,use_container_width=True,column_config={'valida':st.column_config.CheckboxColumn('Válida',default=False),'local':'Região','dmo':'DMO (g/cm²)','t_score':'T-score','z_score':'Z-score'})
+    selected=[r for r in rows if r.get('local') and r.get('valida') is True]
+    with st.expander('Informações adicionais (opcional)', expanded=False):
+        equipment=st.text_input('Equipamento')
+        indication=st.text_input('Indicação clínica')
+        quality=st.text_area('Qualidade técnica e artefatos')
+        comparison=st.text_area('Comparação com exames anteriores')
     import re
     def number(v):
         v=str(v).strip().replace('−','-').replace(',','.')
@@ -167,11 +165,16 @@ if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria ós
         pass
     signature=hashlib.sha256(json.dumps([rows,selected,group,quality,equipment,indication,comparison],ensure_ascii=False,default=str).encode()).hexdigest()
     confirmed=st.checkbox('Conferi os valores e a validade técnica das regiões com o exame original',key='dxa_confirm_'+signature)
-    if st.button('Gerar pré-laudo',disabled=not(confirmed and quality.strip() and selected and group!='Não informado')):
-        lines=['DENSITOMETRIA ÓSSEA — PRÉ-LAUDO EXPERIMENTAL','','TÉCNICA','Absorciometria por dupla energia de raios X (DXA). Equipamento: '+(equipment or 'não informado')+'.','Indicação: '+(indication or 'não informada')+'.','Qualidade técnica: '+quality,'','RESULTADOS']
+    if classification.startswith('Classificação pendente'):
+        st.caption('Classificação indisponível: confira grupo clínico, regiões e escores.')
+    if st.button('Gerar pré-laudo',disabled=not(confirmed and selected and group!='Não informado')):
+        lines=['DENSITOMETRIA ÓSSEA — PRÉ-LAUDO EXPERIMENTAL','','TÉCNICA','Absorciometria por dupla energia de raios X (DXA).']
+        for label,value in [('Equipamento',equipment),('Indicação',indication),('Qualidade técnica',quality)]:
+            if value.strip(): lines.append(label+': '+value.strip())
+        lines+=['','RESULTADOS']
         for r in selected:
             lines.append(f"{r['local']}: DMO {r.get('dmo') or 'não informado'}; T-score {r.get('t_score') or 'não informado'}; Z-score {r.get('z_score') or 'não informado'}.")
-        lines+=['','CONCLUSÃO',classification,'Comparação: '+(comparison or 'não avaliada')+'.','','Rascunho experimental sujeito à revisão médica; não é laudo assinado.']
+        lines+=['','CONCLUSÃO',classification,*(['Comparação: '+comparison.strip()] if comparison.strip() else []),'','Rascunho experimental sujeito à revisão médica; não é laudo assinado.']
         st.session_state['dxa_text_'+signature]='\n'.join(lines)
     if st.session_state.get('dxa_text_'+signature):
         draft=st.text_area('Pré-laudo editável — não validado',key='dxa_text_'+signature,height=350)
