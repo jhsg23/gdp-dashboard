@@ -5,4 +5,4 @@ Pillow
 pylibjpeg
 pylibjpeg-libjpeg
 pylibjpeg-openjpeg
-openai
+openai>=1.68,<3
