@@ -54,7 +54,26 @@ if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria ós
     import json
     st.subheader('Densitometria óssea — pré-laudo experimental')
     st.info('Use fotos anonimizadas da folha de resultados. A foto não permite medir densidade óssea nem validar a aquisição.')
-    photos = st.file_uploader('Fotos dos resultados', type=['jpg','jpeg','png'], accept_multiple_files=True, key='dxa_photos')
+    mode = st.radio('Como adicionar fotos?', ['Câmera', 'Galeria'], horizontal=True, key='dxa_mode')
+    if 'dxa_camera_saved' not in st.session_state:
+        st.session_state['dxa_camera_saved'] = []
+    if mode == 'Câmera':
+        shot = st.camera_input('Tirar foto do resultado anonimizado', key='dxa_camera')
+        if st.button('Adicionar foto', disabled=shot is None, key='dxa_add'):
+            saved = st.session_state['dxa_camera_saved']
+            if len(saved) < 6 and all(f.getvalue() != shot.getvalue() for f in saved):
+                saved.append(shot)
+            elif len(saved) >= 6:
+                st.warning('Limite de 6 fotos.')
+        if st.button('Limpar fotos da câmera', key='dxa_clear'):
+            st.session_state['dxa_camera_saved'] = []
+        photos = st.session_state['dxa_camera_saved']
+    else:
+        photos = st.file_uploader('Selecionar fotos da galeria', type=['jpg','jpeg','png'], accept_multiple_files=True, key='dxa_photos_v2') or []
+    if photos:
+        st.success(f'{len(photos)} foto(s) carregada(s). Confira as imagens abaixo.')
+    else:
+        st.info('Nenhuma foto carregada. Na câmera, tire a foto e clique em Adicionar foto.')
     fp = hashlib.sha256(b''.join(hashlib.sha256(f.getvalue()).digest() for f in photos)).hexdigest()
     if st.session_state.get('dxa_fp') != fp:
         st.session_state['dxa_fp'] = fp
