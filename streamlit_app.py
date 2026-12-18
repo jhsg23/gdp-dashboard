@@ -52,7 +52,7 @@ if not st.checkbox("Confirmo que os exames são sintéticos ou anonimizados, inc
 if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria óssea (DXA)']) == 'Densitometria óssea (DXA)':
     from PIL import ImageOps
     import json
-    st.subheader('Densitometria óssea — transcrição experimental')
+    st.subheader('Densitometria óssea — pré-laudo experimental')
     st.info('Use fotos anonimizadas da folha de resultados. A foto não permite medir densidade óssea nem validar a aquisição.')
     photos = st.file_uploader('Fotos dos resultados', type=['jpg','jpeg','png'], accept_multiple_files=True, key='dxa_photos')
     fp = hashlib.sha256(b''.join(hashlib.sha256(f.getvalue()).digest() for f in photos)).hexdigest()
@@ -76,7 +76,7 @@ if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria ós
     elif photos:
         st.error('Limite: 6 fotos e 30 MB.')
     consent=st.checkbox('Fotos sem identificação, autorizadas para envio externo exclusivamente para pesquisa', key='dxa_consent')
-    if st.button('Extrair valores impressos', disabled=not(valid and consent)):
+    if st.button('Analisar densitometria', disabled=not(valid and consent)):
         try:
             key=os.environ.get('OPENAI_API_KEY') or st.secrets.get('OPENAI_API_KEY','')
             result=OpenAI(api_key=key,timeout=90,max_retries=1).responses.create(model=os.environ.get('OPENAI_MODEL','gpt-4.1'),input=[{'role':'user','content':content}],max_output_tokens=1500,store=False)
@@ -84,21 +84,28 @@ if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria ós
             if raw.startswith('```'): raw=raw.split('\n',1)[1].rsplit('```',1)[0]
             rows=json.loads(raw)
             if not isinstance(rows,list) or len(rows)>30: raise ValueError('Formato')
-            st.session_state['dxa_rows']=[{k:str(r.get(k,'') or '')[:120] for k in ['local','dmo','t_score','z_score']} for r in rows if isinstance(r,dict)]
+            st.session_state['dxa_rows']=[{k:str(r.get(k) if r.get(k) is not None else '')[:120] for k in ['local','dmo','t_score','z_score']} for r in rows if isinstance(r,dict)]
             st.session_state.pop('dxa_confirm',None)
         except Exception:
             st.error('Não foi possível extrair os valores. Confira a API ou digite manualmente.')
-    rows=st.data_editor(st.session_state.get('dxa_rows',[{'local':'','dmo':'','t_score':'','z_score':''}]),num_rows='dynamic',key='dxa_editor_'+fp, use_container_width=True)
+    if not st.session_state.get('dxa_rows'):
+        st.info('Carregue as fotos, marque a autorização e clique em Analisar densitometria. Os valores aparecerão aqui.')
+        st.stop()
+    st.success('Valores extraídos. Confira com o exame original antes de gerar o pré-laudo.')
+    rows=st.data_editor(st.session_state['dxa_rows'],num_rows='dynamic',key='dxa_editor_'+fp, use_container_width=True)
     group=st.selectbox('Grupo clínico confirmado pelo revisor',['Não informado','Mulher pós-menopausa','Homem com 50 anos ou mais','Mulher pré-menopausa adulta','Homem adulto abaixo de 50 anos','Outro / pediátrico'])
-    quality=st.text_area('Qualidade técnica e artefatos (avaliação médica; não inferir da foto)')
-    confirmed=st.checkbox('Conferi todos os valores, sinais, unidades e regiões com o resultado original',key='dxa_confirm')
-    if st.button('Montar rascunho de transcrição',disabled=not confirmed):
-        lines=['DENSITOMETRIA ÓSSEA — RASCUNHO EXPERIMENTAL','Técnica: DXA (confirmar equipamento e aquisição).','Grupo informado: '+group,'Qualidade técnica: '+(quality or 'Pendente de avaliação médica.'),'Resultados transcritos (DMO em g/cm², confirmar unidade):']
+    quality=st.text_area('Qualidade técnica e artefatos (opcional; avaliação médica)')
+    conclusion=st.text_area('Conclusão informada pelo médico (opcional)')
+    confirmed=st.checkbox('Conferi os valores, sinais, unidades e regiões com o resultado original',key='dxa_confirm')
+    if st.button('Gerar pré-laudo',disabled=not confirmed):
+        lines=['DENSITOMETRIA ÓSSEA — PRÉ-LAUDO EXPERIMENTAL','', 'TÉCNICA','Absorciometria por dupla energia de raios X (DXA), conforme resultado apresentado.','Grupo clínico: '+group,'Qualidade técnica: '+(quality or 'Pendente de avaliação médica.'),'','RESULTADOS']
         for r in rows:
             if r.get('local'): lines.append(f"{r['local']}: DMO {r.get('dmo') or 'não informado'}; T-score {r.get('t_score') or 'não informado'}; Z-score {r.get('z_score') or 'não informado'}.")
-        lines+=['Conclusão: classificação densitométrica pendente de avaliação médica.','Comparação: não avaliada.']
+        lines+=['','CONCLUSÃO',conclusion.strip() or 'Classificação densitométrica pendente de avaliação médica.','Comparação com exames anteriores: não avaliada.']
         st.session_state['dxa_text']='\n'.join(lines)
-    st.text_area('Rascunho editável — não validado',key='dxa_text',height=300)
+    if st.session_state.get('dxa_text'):
+        draft=st.text_area('Pré-laudo editável — não validado',key='dxa_text',height=320)
+        st.code(draft,language=None)
     st.caption('Referência: ISCD Official Adult Positions. Não utilizar para assistência clínica.')
     st.stop()
 
