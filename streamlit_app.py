@@ -88,8 +88,9 @@ if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria ós
                 if im.width*im.height > 24_000_000: raise ValueError('Imagem grande')
                 im = ImageOps.exif_transpose(im).convert('RGB')
                 st.image(im, caption='Confira legibilidade e ausência de identificação', width=350)
-                buf=io.BytesIO(); im.save(buf, format='PNG')
-                content.append({'type':'input_image','image_url':'data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode('ascii'),'detail':'high'})
+                im.thumbnail((2400,2400))
+                buf=io.BytesIO(); im.save(buf, format='JPEG', quality=92)
+                content.append({'type':'input_image','image_url':'data:image/jpeg;base64,'+base64.b64encode(buf.getvalue()).decode('ascii'),'detail':'high'})
         except Exception:
             valid=False; st.error('Foto inválida ou muito grande.')
     elif photos:
@@ -98,19 +99,33 @@ if st.radio('Modalidade de trabalho', ['Raio-X / Tomografia', 'Densitometria ós
     if st.button('Analisar densitometria', disabled=not(valid and consent)):
         try:
             key=os.environ.get('OPENAI_API_KEY') or st.secrets.get('OPENAI_API_KEY','')
-            result=OpenAI(api_key=key,timeout=90,max_retries=1).responses.create(model=os.environ.get('OPENAI_MODEL','gpt-4.1'),input=[{'role':'user','content':content}],max_output_tokens=1500,store=False)
-            raw=result.output_text.strip()
-            if raw.startswith('```'): raw=raw.split('\n',1)[1].rsplit('```',1)[0]
-            rows=json.loads(raw)
-            if not isinstance(rows,list) or len(rows)>30: raise ValueError('Formato')
-            st.session_state['dxa_rows']=[{k:str(r.get(k) if r.get(k) is not None else '')[:120] for k in ['local','dmo','t_score','z_score']} for r in rows if isinstance(r,dict)]
-            st.session_state.pop('dxa_confirm',None)
-        except Exception:
-            st.error('Não foi possível extrair os valores. Confira a API ou digite manualmente.')
+            if not key:
+                raise ValueError('API não configurada')
+            with st.spinner('Lendo os resultados das fotos...'):
+                result=OpenAI(api_key=key,timeout=90,max_retries=1).responses.create(model=os.environ.get('OPENAI_MODEL','gpt-4.1'),input=[{'role':'user','content':content}],max_output_tokens=3500,store=False)
+                raw=result.output_text.strip()
+                if raw.startswith('```'): raw=raw.split('\n',1)[1].rsplit('```',1)[0]
+                rows=json.loads(raw)
+                if not isinstance(rows,list) or not rows or len(rows)>30: raise ValueError('Formato')
+                clean=[{k:str(r.get(k) if r.get(k) is not None else '')[:120] for k in ['local','dmo','t_score','z_score']} for r in rows if isinstance(r,dict) and r.get('local')]
+                if not clean: raise ValueError('Sem resultados')
+                st.session_state['dxa_rows']=clean
+                st.session_state.pop('dxa_confirm',None)
+                st.session_state.pop('dxa_text',None)
+        except APIError as exc:
+            status=getattr(exc,'status_code',None)
+            st.error(f'Falha na API: {type(exc).__name__} (HTTP {status or "indisponível"}). Confira a configuração, o modelo e os créditos.')
+        except (ValueError, IndexError):
+            st.error('API sem configuração ou resposta sem valores válidos. Confira a configuração e a legibilidade das fotos.')
+        except Exception as exc:
+            st.error(f'Falha na análise: {type(exc).__name__}. Confira a configuração do servidor.')
     if not st.session_state.get('dxa_rows'):
-        st.info('Carregue as fotos, marque a autorização e clique em Analisar densitometria. Os valores aparecerão aqui.')
-        st.stop()
-    st.success('Valores extraídos. Confira com o exame original antes de gerar o pré-laudo.')
+        if st.button('Digitar valores manualmente', key='dxa_manual'):
+            st.session_state['dxa_rows']=[{'local':r,'dmo':'','t_score':'','z_score':''} for r in ['Coluna lombar L1-L4','Colo femoral','Fêmur total']]
+        else:
+            st.info('Carregue as fotos, marque a autorização e clique em Analisar densitometria. Os valores aparecerão aqui.')
+            st.stop()
+    st.info('Confira ou preencha os valores com o exame original antes de gerar o pré-laudo.')
     rows=st.data_editor(st.session_state['dxa_rows'],num_rows='dynamic',key='dxa_editor_'+fp, use_container_width=True)
     group=st.selectbox('Grupo clínico confirmado pelo revisor',['Não informado','Mulher pós-menopausa','Homem com 50 anos ou mais','Mulher pré-menopausa adulta','Homem adulto abaixo de 50 anos','Outro / pediátrico'])
     quality=st.text_area('Qualidade técnica e artefatos (opcional; avaliação médica)')
